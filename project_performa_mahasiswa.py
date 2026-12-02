@@ -6,7 +6,12 @@ import plotly.express as px
 import os
 import io
 from datetime import datetime
-import hashlib
+from argon2 import PasswordHasher, Type
+from argon2.exceptions import (
+    InvalidHashError,
+    VerificationError,
+    VerifyMismatchError,
+)
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 
@@ -19,9 +24,41 @@ st.set_page_config(
     layout="wide"
 )
 
-# Fungsi Hash Password SHA-256
+# ==========================================
+# PENGAMANAN PASSWORD MENGGUNAKAN ARGON2ID
+# ==========================================
+# Parameter awal mengikuti rekomendasi minimum OWASP untuk Argon2id:
+# memory_cost = 19 MiB (dalam KiB), time_cost = 2, parallelism = 1.
+# Uji kembali parameter ini pada server produksi agar waktu login tetap wajar.
+PASSWORD_HASHER = PasswordHasher(
+    time_cost=2,
+    memory_cost=19 * 1024,
+    parallelism=1,
+    hash_len=32,
+    salt_len=16,
+    type=Type.ID,
+)
+
 def make_hash(password):
-    return hashlib.sha256(str.encode(password)).hexdigest()
+    """Membuat hash Argon2id baru dengan salt acak otomatis."""
+    return PASSWORD_HASHER.hash(str(password))
+
+
+def verify_password(password, stored_hash):
+    """Memverifikasi password yang tersimpan dalam format Argon2id saja.
+
+    Mengembalikan pasangan: (password_valid, needs_rehash).
+    Hash dengan format lain ditolak; tidak ada fallback algoritma lama.
+    """
+    if not isinstance(stored_hash, str) or not stored_hash.startswith("$argon2id$"):
+        return False, False
+
+    try:
+        valid = PASSWORD_HASHER.verify(stored_hash, str(password))
+        needs_rehash = PASSWORD_HASHER.check_needs_rehash(stored_hash)
+        return bool(valid), bool(needs_rehash)
+    except (VerifyMismatchError, VerificationError, InvalidHashError):
+        return False, False
 
 # Inisialisasi Session State
 if 'logged_in' not in st.session_state:
@@ -129,9 +166,31 @@ if not st.session_state.logged_in:
         
         if st.button("Masuk", type="primary"):
             users_df = load_user_db()
-            hashed_pass = make_hash(login_pass)
-            matched = users_df[(users_df['username'] == login_user) & (users_df['password'] == hashed_pass)]
-            
+
+            # Cari akun berdasarkan username, lalu verifikasi password dengan
+            # Argon2id (bukan membandingkan hash yang baru dibuat).
+            user_indices = users_df.index[
+                users_df['username'].astype(str) == str(login_user)
+            ]
+            matched = users_df.iloc[0:0]
+            account_needs_password_reset = False
+
+            if len(user_indices) > 0:
+                user_idx = user_indices[0]
+                stored_hash = users_df.at[user_idx, 'password']
+                password_valid, needs_rehash = verify_password(login_pass, stored_hash)
+
+                if password_valid:
+                    # Perbarui hash Argon2id bila parameter konfigurasi berubah.
+                    if needs_rehash:
+                        users_df.at[user_idx, 'password'] = make_hash(login_pass)
+                        users_df.to_csv(USER_DB, index=False)
+
+                    matched = users_df.loc[[user_idx]]
+                elif not (isinstance(stored_hash, str) and stored_hash.startswith("$argon2id$")):
+                    # Hash akun lama/tidak didukung tidak diverifikasi dengan algoritma lain.
+                    account_needs_password_reset = True
+
             if not matched.empty:
                 st.session_state.logged_in = True
                 st.session_state.username = login_user
@@ -143,7 +202,13 @@ if not st.session_state.logged_in:
                 st.success(f"Berhasil masuk sebagai {st.session_state.user_role}!")
                 st.rerun()
             else:
-                st.error("Username atau password salah!")
+                if account_needs_password_reset:
+                    st.warning(
+                        "Akun ini belum menggunakan format password Argon2id. "
+                        "Silakan hubungi administrator untuk reset password sebelum login."
+                    )
+                else:
+                    st.error("Username atau password salah!")
 
     with tab_register:
         st.subheader("Registrasi Akun Mandiri Mahasiswa")
@@ -747,7 +812,7 @@ else:
         
         st.markdown("""
         - **Model:** Random Forest Classifier & XGBoost Classifier
-        - **Keamanan:** Encrypted SHA-256 Authentication & RBAC (Mahasiswa, Tim BK, Wakil Rektor, Administrator)
+        - **Keamanan:** Argon2id Password Hashing & RBAC (Mahasiswa, Tim BK, Wakil Rektor, Administrator)
         - **Fitur Utama:** Dashboard Eksekutif Wakil Rektor (memperlihatkan riwayat yang dari bk sudah sampaikan.), Rekap Bulanan Akademik/Non-Akademik, Manajemen Hapus Data BK, dan Daftar Pemanggilan Khusus.
         """)
         
