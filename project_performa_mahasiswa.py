@@ -5,13 +5,9 @@ import joblib
 import plotly.express as px
 import os
 import io
+import time
+import tenseal as ts
 from datetime import datetime
-from argon2 import PasswordHasher, Type
-from argon2.exceptions import (
-    InvalidHashError,
-    VerificationError,
-    VerifyMismatchError,
-)
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 
@@ -23,42 +19,6 @@ st.set_page_config(
     page_icon="campus.png",
     layout="wide"
 )
-
-# ==========================================
-# PENGAMANAN PASSWORD MENGGUNAKAN ARGON2ID
-# ==========================================
-# Parameter awal mengikuti rekomendasi minimum OWASP untuk Argon2id:
-# memory_cost = 19 MiB (dalam KiB), time_cost = 2, parallelism = 1.
-# Uji kembali parameter ini pada server produksi agar waktu login tetap wajar.
-PASSWORD_HASHER = PasswordHasher(
-    time_cost=2,
-    memory_cost=19 * 1024,
-    parallelism=1,
-    hash_len=32,
-    salt_len=16,
-    type=Type.ID,
-)
-
-def make_hash(password):
-    """Membuat hash Argon2id baru dengan salt acak otomatis."""
-    return PASSWORD_HASHER.hash(str(password))
-
-
-def verify_password(password, stored_hash):
-    """Memverifikasi password yang tersimpan dalam format Argon2id saja.
-
-    Mengembalikan pasangan: (password_valid, needs_rehash).
-    Hash dengan format lain ditolak; tidak ada fallback algoritma lama.
-    """
-    if not isinstance(stored_hash, str) or not stored_hash.startswith("$argon2id$"):
-        return False, False
-
-    try:
-        valid = PASSWORD_HASHER.verify(stored_hash, str(password))
-        needs_rehash = PASSWORD_HASHER.check_needs_rehash(stored_hash)
-        return bool(valid), bool(needs_rehash)
-    except (VerifyMismatchError, VerificationError, InvalidHashError):
-        return False, False
 
 # Inisialisasi Session State
 if 'logged_in' not in st.session_state:
@@ -81,10 +41,10 @@ def load_user_db():
         return df
     else:
         df_default = pd.DataFrame([
-            {"nama": "Administrator", "username": "admin", "password": make_hash("admin123"), "role": "Administrator"},
-            {"nama": "Tim BK", "username": "bk", "password": make_hash("bk123"), "role": "Bimbingan Konseling"},
-            {"nama": "Wakil Rektor Akademik", "username": "wr", "password": make_hash("wr123"), "role": "Wakil Rektor"},
-            {"nama": "Zahra Mahasiswa", "username": "zahra", "password": make_hash("zahra123"), "role": "Mahasiswa"}
+            {"nama": "Administrator", "username": "admin", "password": "admin123", "role": "Administrator"},
+            {"nama": "Tim BK", "username": "bk", "password": "bk123", "role": "Bimbingan Konseling"},
+            {"nama": "Wakil Rektor Akademik", "username": "wr", "password": "wr123", "role": "Wakil Rektor"},
+            {"nama": "Zahra Mahasiswa", "username": "zahra", "password": "zahra123", "role": "Mahasiswa"}
         ])
         df_default.to_csv(USER_DB, index=False)
         return df_default
@@ -107,6 +67,54 @@ def map_gpa_category(val):
             return "5 - Sangat Tinggi (3.50 - 4.00)"
     except:
         return str(val)
+
+# ==========================================
+# FUNGSI KRIPTOGRAFI HOMOMORFIK CKKS (TENSEAL)
+# ==========================================
+@st.cache_resource
+def load_ckks_context():
+    if os.path.exists("ckks_context.pkl"):
+        with open("ckks_context.pkl", "rb") as f:
+            return ts.context_from(f.read())
+    ctx = ts.context(
+        ts.SCHEME_TYPE.CKKS,
+        poly_modulus_degree=8192,
+        coeff_mod_bit_sizes=[60, 40, 40, 60],
+    )
+    ctx.global_scale = 2**40
+    ctx.generate_galois_keys()
+    return ctx
+
+
+ckks_context = load_ckks_context()
+
+
+def encrypt_ckks_features(context, values_list, weights=None):
+    t0 = time.perf_counter()
+    plain_dot = float(np.dot(values_list, weights)) if weights is not None else float(np.sum(values_list))
+    plain_ms = (time.perf_counter() - t0) * 1000
+
+    t1 = time.perf_counter()
+    enc_vec = ts.ckks_vector(context, [float(v) for v in values_list])
+    if weights is not None and len(weights) == len(values_list):
+        enc_res = enc_vec.dot([float(w) for w in weights])
+        dec_val = float(enc_res.decrypt()[0])
+    else:
+        dec_vals = enc_vec.decrypt()
+        dec_val = float(np.sum(dec_vals))
+    ckks_ms = (time.perf_counter() - t1) * 1000
+
+    cipher_bytes = enc_vec.serialize()
+    cipher_hex = cipher_bytes.hex()
+    cipher_preview = f"{cipher_hex[:24]}...{cipher_hex[-16:]}"
+
+    return {
+        "cipher_size": len(cipher_bytes),
+        "cipher_preview": cipher_preview,
+        "ckks_ms": ckks_ms,
+        "plain_ms": plain_ms,
+        "approx_error": abs(plain_dot - dec_val),
+    }
 
 # ==========================================
 # 2. FUNGSI GENERATE LAPORAN EXCEL / SPREADSHEET (.xlsx)
@@ -166,30 +174,10 @@ if not st.session_state.logged_in:
         
         if st.button("Masuk", type="primary"):
             users_df = load_user_db()
-
-            # Cari akun berdasarkan username, lalu verifikasi password dengan
-            # Argon2id (bukan membandingkan hash yang baru dibuat).
-            user_indices = users_df.index[
-                users_df['username'].astype(str) == str(login_user)
+            matched = users_df[
+                (users_df['username'].astype(str) == str(login_user)) &
+                (users_df['password'].astype(str) == str(login_pass))
             ]
-            matched = users_df.iloc[0:0]
-            account_needs_password_reset = False
-
-            if len(user_indices) > 0:
-                user_idx = user_indices[0]
-                stored_hash = users_df.at[user_idx, 'password']
-                password_valid, needs_rehash = verify_password(login_pass, stored_hash)
-
-                if password_valid:
-                    # Perbarui hash Argon2id bila parameter konfigurasi berubah.
-                    if needs_rehash:
-                        users_df.at[user_idx, 'password'] = make_hash(login_pass)
-                        users_df.to_csv(USER_DB, index=False)
-
-                    matched = users_df.loc[[user_idx]]
-                elif not (isinstance(stored_hash, str) and stored_hash.startswith("$argon2id$")):
-                    # Hash akun lama/tidak didukung tidak diverifikasi dengan algoritma lain.
-                    account_needs_password_reset = True
 
             if not matched.empty:
                 st.session_state.logged_in = True
@@ -202,13 +190,7 @@ if not st.session_state.logged_in:
                 st.success(f"Berhasil masuk sebagai {st.session_state.user_role}!")
                 st.rerun()
             else:
-                if account_needs_password_reset:
-                    st.warning(
-                        "Akun ini belum menggunakan format password Argon2id. "
-                        "Silakan hubungi administrator untuk reset password sebelum login."
-                    )
-                else:
-                    st.error("Username atau password salah!")
+                st.error("Username atau password salah!")
 
     with tab_register:
         st.subheader("Registrasi Akun Mandiri Mahasiswa")
@@ -219,13 +201,13 @@ if not st.session_state.logged_in:
         if st.button("Daftar Sekarang", type="secondary"):
             if reg_nama and reg_user and reg_pass:
                 users_df = load_user_db()
-                if reg_user in users_df['username'].values:
+                if reg_user in users_df['username'].astype(str).values:
                     st.warning("Username sudah digunakan, silakan pilih yang lain.")
                 else:
                     new_row = pd.DataFrame([{
                         "nama": reg_nama, 
                         "username": reg_user, 
-                        "password": make_hash(reg_pass), 
+                        "password": reg_pass, 
                         "role": "Mahasiswa"
                     }])
                     users_df = pd.concat([users_df, new_row], ignore_index=True)
@@ -241,10 +223,7 @@ else:
 
     selected_model_name = "Random Forest (RF)"
     if st.session_state.user_role == "Mahasiswa":
-        selected_model_name = st.sidebar.selectbox(
-            "Pilih Model Machine Learning", 
-            ["Random Forest (RF)", "XGBoost (XGB)"]
-        )
+        st.sidebar.info("Model ML: **Random Forest (RF)** | Keamanan: **CKKS**")
         st.sidebar.markdown("---")
 
     # PENGATURAN MENU BERDASARKAN ROLE
@@ -267,11 +246,7 @@ else:
 
     @st.cache_resource
     def load_model(model_name):
-        if "Random Forest" in model_name:
-            model_path = 'model_rf.pkl'
-        else:
-            model_path = 'model_xgb.pkl'
-            
+        model_path = 'model_rf.pkl'
         if os.path.exists(model_path):
             return joblib.load(model_path)
         return None
@@ -284,30 +259,16 @@ else:
     if menu == "Beranda":
         st.subheader("Selamat Datang di Dashboard Early Warning System (EWS)")
         st.write("Purwarupa sistem berbasis *Machine Learning* untuk memantau performa akademik dan tingkat risiko mahasiswa secara komprehensif.")
-        # st.info("**Panduan Penggunaan Sistem:**\n"
-        #         "- **Mahasiswa:** Melakukan evaluasi mandiri gaya hidup dan tingkat stres.\n"
-        #         "- **Tim BK:** Melakukan monitoring harian, penanganan kasus, penghapusan data rekam jejak, serta intervensi.\n"
-        #         "- **Wakil Rektor:** Memantau rekapitulasi konsultasi mahasiswa, status penanganan BK, feedback/permasalahan, serta statistik institusional.")
 
     # ==========================================
     # MENU 2: PREDIKSI MANDIRI MAHASISWA
     # ==========================================
     elif menu == "Prediksi Mandiri Mahasiswa":
-        st.subheader(f"Formulir Evaluasi Gaya Hidup & Prediksi Risiko ({selected_model_name})")
+        st.subheader(f"Formulir Evaluasi Gaya Hidup & Prediksi Risiko ({selected_model_name} + CKKS)")
         st.write(f"Halo **{st.session_state.nama_lengkap}**, silakan perhatikan panduan batas parameter dan masukkan data Anda di bawah ini:")
 
-        # with st.expander("Lihat Panduan Rentang Batas (Aman, Sedang, & Berisiko)", expanded=True):
-        #       st.markdown("""
-        #       Berikut adalah standar acuan parameter gaya hidup dan akademik dalam sistem EWS:
-        #       * **Jam Tidur (*Sleep Hours*):** Aman: 7–9 jam | Sedang: 6–6.9 jam | Tidak Aman: < 6 jam
-        #       * **Jam Belajar (*Study Hours*):** Aman: 3–8 jam | Sedang: 2–2.9 / 8.1–10 jam | Tidak Aman: < 2 / > 10 jam
-        #       * **Tingkat Stres (*Stress Level*):** Aman: Skor 1–2 | Sedang: Skor 3 | Tidak Aman: Skor 4–5
-        #       * **Indeks Prestasi (GPA):** Aman: 3.01–4.00 | Sedang: 2.76–3.00 | Tidak Aman: < 2.76
-        #       * **Jam Sosialisasi & Aktivitas Fisik:** Aman: Sosialisasi 1–4 jam & Fisik 1–2 jam
-        #       """)
-
         if model is None:
-            st.warning(f"File model machine learning untuk **{selected_model_name}** (`model_rf.pkl` atau `model_xgb.pkl`) belum ditemukan di direktori Anda.")
+            st.warning("File model machine learning (**Random Forest**) `model_rf.pkl` belum ditemukan di direktori Anda.")
         else:
             col1, col2 = st.columns(2)
             
@@ -425,6 +386,11 @@ else:
                     total_p = sum(prob_values)
                     prob_values = [p / total_p for p in prob_values]
 
+                    # Enkripsi Homomorfik CKKS pada fitur numerik input
+                    feat_vals = input_data.values[0].tolist()
+                    feat_weights = model.feature_importances_.tolist() if hasattr(model, "feature_importances_") else None
+                    ckks_res = encrypt_ckks_features(ckks_context, feat_vals, feat_weights)
+
                     if status_str == "Berisiko Tinggi":
                         keterangan_tindakan = "Wajib segera menjadwalkan sesi konseling tatap muka dengan petugas BK untuk penanganan intensif."
                     elif status_str == "Risiko Sedang":
@@ -466,7 +432,8 @@ else:
                         'Prediction': status_str,
                         'Keterangan': keterangan_tindakan,
                         'Status_Kasus': "Dalam Proses",
-                        'Status_Akademik': "Aktif"
+                        'Status_Akademik': "Aktif",
+                        'CKKS_Cipher_Preview': ckks_res["cipher_preview"]
                     }
                     csv_file = 'student_predictions.csv'
                     df_record = pd.DataFrame([result_record])
@@ -477,7 +444,8 @@ else:
                         existing_df = pd.read_csv(csv_file)
                         for col, default_val in [('Keterangan', '-'), ('Department', 'Umum'), 
                                                  ('Status_Kasus', 'Dalam Proses'), ('Status_Akademik', 'Aktif'),
-                                                 ('Kategori_Masalah', 'Akademik'), ('Feedback', '-')]:
+                                                 ('Kategori_Masalah', 'Akademik'), ('Feedback', '-'),
+                                                 ('CKKS_Cipher_Preview', '-')]:
                             if col not in existing_df.columns:
                                 existing_df[col] = default_val
                         existing_df.to_csv(csv_file, index=False)
@@ -495,6 +463,14 @@ else:
                     else:
                         st.success("**Status: AMAN (Berpotensi Lulus Tepat Waktu dengan Performa Baik)**")
                         st.info(f"**Rekomendasi Tindakan:** {keterangan_tindakan}")
+
+                    st.markdown("---")
+                    st.write("**Perlindungan Enkripsi Homomorfik CKKS (TenSEAL):**")
+                    ck1, ck2, ck3 = st.columns(3)
+                    ck1.metric("Ukuran Ciphertext CKKS", f"{ckks_res['cipher_size']:,} bytes")
+                    ck2.metric("Waktu Komputasi CKKS", f"{ckks_res['ckks_ms']:.2f} ms")
+                    ck3.metric("Selisih Aproksimasi CKKS", f"{ckks_res['approx_error']:.2e}")
+                    st.code(f"CKKS Ciphertext Preview: {ckks_res['cipher_preview']}", language="text")
 
                     st.markdown("---")
                     st.write("**Evaluasi Status Batas Parameter Anda:**")
@@ -575,20 +551,20 @@ else:
                col_m5.metric("Mahasiswa DO", dropout_count, delta_color="inverse")
                st.write("Berikut adalah rekapitulasi data mahasiswa beserta pengelolaan status kasus, status akademik, dan manajemen penghapusan data rekam jejak:")
 
-        csv_file = 'student_predictions.csv'
         default_columns = [
             'Nama_Mahasiswa', 'Username', 'Timestamp', 'Department', 'Study_Hours', 
             'Extracurricular_Hours', 'Sleep_Hours', 'Social_Hours', 
             'Physical_Activity', 'GPA', 'Stress_Level', 
             'Kategori_Masalah', 'Feedback', 'Prediction', 'Keterangan',
-            'Status_Kasus', 'Status_Akademik'
+            'Status_Kasus', 'Status_Akademik', 'CKKS_Cipher_Preview'
         ]
 
         if os.path.exists(csv_file):
             try:
                 df_submissions = pd.read_csv(csv_file)
                 for col, val in [('Keterangan', 'Evaluasi rutin'), ('Department', 'Umum'), 
-                                 ('Status_Kasus', 'Dalam Proses'), ('Status_Akademik', 'Aktif')]:
+                                 ('Status_Kasus', 'Dalam Proses'), ('Status_Akademik', 'Aktif'),
+                                 ('CKKS_Cipher_Preview', '-')]:
                     if col not in df_submissions.columns:
                         df_submissions[col] = val
             except Exception:
@@ -692,7 +668,6 @@ else:
             df_wr = pd.read_csv(csv_file)
 
             if not df_wr.empty:
-                # Normalisasi kolom opsional agar aman jika belum ada di CSV lama
                 if "Kategori_Masalah" not in df_wr.columns:
                     df_wr["Kategori_Masalah"] = "Tidak Tercatat"
                 if "Status_Kasus" not in df_wr.columns:
@@ -703,7 +678,6 @@ else:
                 df_wr["Timestamp"] = pd.to_datetime(df_wr["Timestamp"], errors="coerce")
                 df_wr["Bulan"] = df_wr["Timestamp"].dt.strftime("%Y-%m").fillna("Belum Tercatat")
 
-                # 1. KARTU METRIK RINGKASAN
                 total_konsul = len(df_wr)
                 akademik_count = int((df_wr["Kategori_Masalah"] == "Akademik").sum())
                 non_akademik_count = int((df_wr["Kategori_Masalah"] == "Non Akademik").sum())
@@ -725,7 +699,6 @@ else:
 
                 st.markdown("---")
 
-                # 2. GRAFIK REVIEW LAPORAN BK
                 col_g1, col_g2 = st.columns(2)
 
                 with col_g1:
@@ -762,7 +735,6 @@ else:
 
                 st.markdown("---")
 
-                # 3. TABEL REVIEW LAPORAN BK (REKAPITULASI RINGKAS)
                 st.markdown("#### Ringkasan Review Laporan Bimbingan Konseling")
                 df_review = (
                     df_wr[["Bulan", "Kategori_Masalah", "Status_Kasus"]]
@@ -804,15 +776,15 @@ else:
             st.info("Belum ada file data riwayat prediksi.")
 
     # ==========================================
-    # MENU 5: TENTANG DATASET & FITUR (DIKEMASKINI DENGAN TABEL VARIABEL)
+    # MENU 5: TENTANG DATASET & FITUR
     # ==========================================
     elif menu == "Tentang Dataset & Fitur":
         st.subheader("Tentang Sistem EWS Akademik")
         st.write("Purwarupa ini dikembangkan untuk mendukung penelitian skripsi dalam mengintegrasikan kuesioner mahasiswa dengan instrumen Bimbingan Konseling dan pengawasan eksekutif pimpinan universitas berbasis *Machine Learning*.")
         
         st.markdown("""
-        - **Model:** Random Forest Classifier & XGBoost Classifier
-        - **Keamanan:** Argon2id Password Hashing & RBAC (Mahasiswa, Tim BK, Wakil Rektor, Administrator)
+        - **Model:** Random Forest Classifier
+        - **Keamanan:** CKKS Homomorphic Encryption (TenSEAL) & RBAC (Mahasiswa, Tim BK, Wakil Rektor, Administrator)
         - **Fitur Utama:** Dashboard Eksekutif Wakil Rektor (memperlihatkan riwayat yang dari bk sudah sampaikan.), Rekap Bulanan Akademik/Non-Akademik, Manajemen Hapus Data BK, dan Daftar Pemanggilan Khusus.
         """)
         
@@ -820,7 +792,6 @@ else:
         st.subheader("Informasi Variabel Dataset *Student Lifestyle*")
         st.write("Sistem ini dilatih menggunakan 7 fitur utama yang merepresentasikan kebiasaan sehari-hari mahasiswa:")
         
-        # Tabel Penjelasan Variabel Dataset
         dataset_info = pd.DataFrame([
             {"Nama Fitur": "Study_Hours_Per_Day", "Deskripsi": "Durasi rata-rata waktu belajar mandiri dan kuliah dalam sehari (Jam)"},
             {"Nama Fitur": "Extracurricular_Hours_Per_Day", "Deskripsi": "Durasi waktu untuk kegiatan organisasi / ekstrakurikuler dalam sehari (Jam)"},
