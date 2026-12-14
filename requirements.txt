@@ -1,8 +1,8 @@
 streamlit
 pandas
-numpy
-scikit-learn
+numpy==2.4.6
+scikit-learn==1.6.1
 joblib
 plotly
-tenseal
 openpyxl
+tenseal
