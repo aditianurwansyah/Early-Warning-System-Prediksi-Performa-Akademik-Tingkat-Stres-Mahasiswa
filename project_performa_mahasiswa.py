@@ -30,7 +30,7 @@ if "nama_lengkap" not in st.session_state:
 if "user_role" not in st.session_state:
     st.session_state.user_role = ""
 
-# Database Akun Lokal (CSV)
+# Database Akun Lokal (CSV) & Riwayat Prediksi
 USER_DB = "users_db.csv"
 PREDICTIONS_CSV = "student_predictions.csv"
 
@@ -1001,6 +1001,12 @@ else:
                 ].copy()
             else:
                 df_filtered = df_submissions.copy()
+
+            # Sembunyikan kolom CKKS_Cipher_Preview pada tampilan & ekspor BK
+            if st.session_state.user_role == "Bimbingan Konseling":
+                df_filtered = df_filtered.drop(
+                    columns=["CKKS_Cipher_Preview"], errors="ignore"
+                )
 
             st.write(
                 "##### **Perbarui Status Penanganan & Status Akademik"
