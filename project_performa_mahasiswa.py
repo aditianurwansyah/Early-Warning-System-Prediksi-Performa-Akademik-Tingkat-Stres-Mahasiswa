@@ -246,12 +246,25 @@ else:
 
     @st.cache_resource
     def load_model(model_name):
-        model_path = 'model_rf.pkl'
-        if os.path.exists(model_path):
-            return joblib.load(model_path)
-        return None
+    model_path = "model_rf.pkl"
+    if not os.path.exists(model_path):
+    return None
 
-    model = load_model(selected_model_name)
+  try:
+    return joblib.load(model_path)
+  except Exception as e:
+    import sklearn
+    st.error(
+        f"Gagal memuat `{model_path}` (kemungkinan beda versi `scikit-learn` "
+        f"setelah pin versi dihapus; versi aktif saat ini: "
+        f"`scikit-learn=={sklearn.__version__}`, `numpy=={np.__version__}`)."
+    )
+    st.info(
+        "Solusi: Latih ulang dan simpan ulang `model_rf.pkl` pada versi"
+        " `scikit-learn` yang sama dengan lingkungan aplikasi ini, lalu"
+        " unggah ulang `model_rf.pkl` ke GitHub."
+    )
+    return None
 
     # ==========================================
     # MENU 1: BERANDA
